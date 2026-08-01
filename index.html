@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>High-Speed Air-Gapped Optical Transfer</title>
+    <!-- Offline/Local Ready: Replace CDN links with local scripts if completely offline -->
+    <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.1/build/qrcode.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+    <style>
+        :root { --primary: #0066ff; --bg: #121212; --card: #1e1e1e; --accent: #28a745; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: #fff; margin: 0; display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+        .container { width: 100%; max-width: 450px; padding: 15px; box-sizing: border-box; text-align: center; }
+        .card { background: var(--card); padding: 20px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); }
+        button { background: var(--primary); color: white; border: none; padding: 14px 20px; border-radius: 10px; cursor: pointer; font-size: 15px; font-weight: bold; width: 100%; margin: 8px 0; transition: background 0.2s, transform 0.1s; }
+        button:active { transform: scale(0.98); }
+        input[type="file"] { margin: 15px 0; font-size: 14px; width: 100%; color: #ccc; }
+        canvas { width: 100%; border-radius: 12px; margin-top: 10px; background: #fff; }
+        #video-preview { width: 100%; border-radius: 12px; display: none; background: #000; object-fit: cover; }
+        .progress-bar { height: 10px; background: #333; border-radius: 5px; margin: 15px 0; overflow: hidden; }
+        .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.1s linear; }
+        .status-text { font-family: monospace; font-size: 13px; color: #bbb; margin: 10px 0; line-height: 1.4; word-break: break-all; }
+        .error-msg { color: #ff5555; background: rgba(255, 85, 85, 0.1); padding: 10px; border-radius: 8px; border: 1px solid #ff5555; margin-top: 10px; font-size: 12px; text-align: left; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h2 style="margin: 10px 0;">⚡ Optical Transfer</h2>
+        
+        <div class="card">
+            <!-- MENU -->
+            <div id="view-home">
+                <p style="color: #aaa; font-size: 14px;">Air-Gapped Optical Data Transfer (No Internet/Bluetooth)</p>
+                <button onclick="switchView('sender')">SENDER (Display Code)</button>
+                <button onclick="switchView('receiver')">RECEIVER (Scan Camera)</button>
+            </div>
+
+            <!-- SENDER SECTION -->
+            <div id="view-sender" class="hidden">
+                <h3>Sender Mode</h3>
+                <input type="file" id="file-input">
+                <div class="status-text" id="sender-status">Select a file to begin...</div>
+                <canvas id="qr-canvas"></canvas>
+                <button style="background:#444" onclick="location.reload()">Back</button>
+            </div>
+
+            <!-- RECEIVER SECTION -->
+            <div id="view-receiver" class="hidden">
+                <h3>Receiver Mode</h3>
+                <video id="video-preview" playsinline muted></video>
+                <canvas id="hidden-canvas" class="hidden"></canvas>
+                
+                <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+                <div class="status-text" id="receiver-status">Camera ready</div>
+                
+                <div id="error-log" class="hidden"></div>
+                
+                <button id="camera-btn" onclick="initCamera()">Start Camera</button>
+                <button style="background:#444" onclick="location.reload()">Restart</button>
+            </div>
+        </div>
+    </div>
+
+<script>
+    // --- HIGH-SPEED CONFIGURATION ---
+    const CHUNK_SIZE = 380;     // Larger payload chunks (sparse QR density)
+    const DISPLAY_DELAY = 50;    // Target interval ~20 Frames Per Second (ms)
+    
+    function switchView(view) {
+        document.getElementById('view-home').classList.add('hidden');
+        document.getElementById(`view-${view}`).classList.remove('hidden');
+    }
+
+    // Binary / Base64 conversion helpers optimized for performance
+    function uint8ToBase64(bytes) {
+        let binary = '';
+        const len = bytes.byteLength;
+        for (let i = 0; i < len; i++) {
+            binary += String.fromCharCode(bytes[i]);
+        }
+        return btoa(binary);
+    }
+
+    function base64ToUint8(base64) {
+        const binary = atob(base64);
+        const len = binary.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+    }
+
+    // --- SENDER ---
+    let chunks = [];
+    let isTransmitting = false;
+
+    document.getElementById('file-input').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        document.getElementById('sender-status').innerText = "Processing file...";
+        
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        const total = Math.ceil(bytes.length / CHUNK_SIZE);
+        chunks = [];
+
+        for (let i = 0; i < total; i++) {
+            const chunkData = bytes.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+            const encodedData = uint8ToBase64(chunkData);
+            // Protocol Format: INDEX:TOTAL:FILENAME:PAYLOAD
+            chunks.push(`${i}:${total}:${encodeURIComponent(file.name)}:${encodedData}`);
+        }
+
+        isTransmitting = true;
+        startTransmission();
+    });
+
+    function startTransmission() {
+        let frame = 0;
+        const canvas = document.getElementById('qr-canvas');
+        let lastTime = 0;
+
+        function renderStep(timestamp) {
+            if (!isTransmitting) return;
+
+            if (timestamp - lastTime >= DISPLAY_DELAY) {
+                QRCode.toCanvas(canvas, chunks[frame], { 
+                    width: 360, 
+                    errorCorrectionLevel: 'L', // Low ECC = max speed & minimum complexity
+                    margin: 1
+                });
+                
+                document.getElementById('sender-status').innerText = 
+                    `Broadcasting: Frame ${frame + 1}/${chunks.length} (${Math.round(((frame + 1) / chunks.length) * 100)}%)`;
+                
+                frame = (frame + 1) % chunks.length;
+                lastTime = timestamp;
+            }
+            
+            requestAnimationFrame(renderStep);
+        }
+
+        requestAnimationFrame(renderStep);
+    }
+
+    // --- RECEIVER ---
+    let received = new Map();
+    let totalNeeded = 0;
+    let fileName = "";
+    let scanning = false;
+
+    async function initCamera() {
+        const video = document.getElementById('video-preview');
+        const errLog = document.getElementById('error-log');
+        
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ 
+                video: { facingMode: "environment", frameRate: { ideal: 60 } } 
+            });
+            video.srcObject = stream;
+            video.setAttribute("playsinline", true);
+            await video.play();
+            
+            video.style.display = "block";
+            document.getElementById('camera-btn').classList.add('hidden');
+            document.getElementById('receiver-status').innerText = "Scanning stream...";
+            scanning = true;
+            requestAnimationFrame(scanTick);
+        } catch (err) {
+            errLog.classList.remove('hidden');
+            errLog.innerHTML = `<div class="error-msg">
+                <strong>Camera Access Blocked:</strong> ${err.message}<br><br>
+                <b>Fix:</b> Must be served via <b>HTTPS</b> or <b>localhost</b>. Ensure camera permissions are granted in site settings.
+            </div>`;
+        }
+    }
+
+    function scanTick() {
+        if (!scanning) return;
+        const video = document.getElementById('video-preview');
+        
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+            const canvas = document.getElementById('hidden-canvas');
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            
+            canvas.height = video.videoHeight;
+            canvas.width = video.videoWidth;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const qr = jsQR(imgData.data, imgData.width, imgData.height, {
+                inversionAttempts: "dontInvert"
+            });
+
+            if (qr) processData(qr.data);
+        }
+        requestAnimationFrame(scanTick);
+    }
+
+    function processData(data) {
+        const parts = data.split(':');
+        if (parts.length < 4) return;
+
+        const idx = parseInt(parts[0], 10);
+        const total = parseInt(parts[1], 10);
+        const name = decodeURIComponent(parts[2]);
+        const payload = parts[3];
+
+        if (!received.has(idx)) {
+            received.set(idx, payload);
+            totalNeeded = total;
+            fileName = name;
+            
+            const progress = (received.size / totalNeeded) * 100;
+            document.getElementById('progress-fill').style.width = `${progress}%`;
+            document.getElementById('receiver-status').innerText = `Received ${received.size} of ${totalNeeded} chunks (${Math.round(progress)}%)`;
+
+            if (received.size === totalNeeded) {
+                scanning = false;
+                downloadFile();
+            }
+        }
+    }
+
+    function downloadFile() {
+        const byteArrays = [];
+        for (let i = 0; i < totalNeeded; i++) {
+            byteArrays.push(base64ToUint8(received.get(i)));
+        }
+
+        const blob = new Blob(byteArrays, { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName || "received_file";
+        a.click();
+        
+        URL.revokeObjectURL(url);
+        document.getElementById('receiver-status').innerText = "✅ TRANSFER COMPLETE! File downloaded.";
+    }
+</script>
+</body>
+</html>
